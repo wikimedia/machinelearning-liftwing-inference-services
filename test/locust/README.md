@@ -131,6 +131,53 @@ It sends the 100 synthetic requests from
 5 fictional policies). Each request gets a unique first line in `content`, so
 the vLLM prefix cache can keep the policy but not the full prompt.
 
+## Decision models (clef-omni)
+
+Clef-Omni is served by native vLLM at `/v1/systemone`. It has its own package,
+not a class in `decision_models`: `MODEL=decision_models` starts every class in
+that package, so a Clef-Omni test would also send load to production
+clef-flash. By default the test targets the copy in the `experimental`
+namespace on ml-serve-eqiad:
+
+```bash
+MODEL=clef_omni locust --host https://inference.svc.eqiad.wmnet:30443 -u 4 --category 20k
+```
+
+`--category` selects the request type. Locust shows one row for each category
+and question count, for example `/v1/systemone [20k 1q]`:
+
+| Category | Request |
+|---|---|
+| `short` | The three T440223 examples (about 150 tokens), the same inputs as clef-flash |
+| `2k`, `8k`, `20k`, `60k` | Different fictional articles from `data/cope_b_synthetic.json`, joined to about this many tokens |
+| `image` | One generated 640×480 PNG as a `data:` URL and a short state |
+| `mixed` (default) | All of the above in one run, with the weights in `MIXED_REQUESTS` |
+
+Use one category per run for the main results and for tuning. Latency goes
+from under a second (`short`) to about 30 s (`60k`), so the `Aggregated` row of
+a mixed run mostly shows the request mix.
+
+`--questions N` (1 to 64, default 1) sets the questions per request. The
+questions are the five cope-b policies as `noul` questions and the three
+T440223 questions, repeated with unique IDs above eight.
+
+Each state starts with a unique line, because vLLM caches prompt prefixes by
+default. At the end the test prints, for each row, the real
+`usage.input_tokens` and, where the test knows the correct answer (one cope-b
+article, or the image colour), how many `noul` answers match it.
+
+After the move to the `llm` namespace, set the names:
+
+```bash
+NS=llm HOST=llm-clef-omni MODEL_NAME=llm-clef-omni MODEL=clef_omni locust --host https://inference.svc.eqiad.wmnet:30443 -u 4 --category 20k
+```
+
+A local vLLM server, for example on ML-Lab, ignores the Host header:
+
+```bash
+MODEL=clef_omni locust --host http://localhost:8000 -u 1 --category short
+```
+
 ## Running load tests using the Makefile
 
 ### 1. Build
