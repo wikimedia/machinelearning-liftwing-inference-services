@@ -16,12 +16,28 @@ else:
     from models import *  # noqa
 
 
+@events.init_command_line_parser.add_listener
+def add_comparison_argument(parser):
+    parser.add_argument(
+        "--skip-comparison",
+        action="store_true",
+        default=False,
+        env_var="LOCUST_SKIP_COMPARISON",
+        help=(
+            "Do not compare the results with the stats in the results "
+            "directory at the end of the test."
+        ),
+    )
+
+
 @events.quitting.add_listener
 def on_test_end(environment, **_kwargs):
     """
     This function will run after the load test is done, hence we use it to compare the results
     against the stats we have saved in the repository.
     """
+    if environment.parsed_options and environment.parsed_options.skip_comparison:
+        return
     old_results = load_all_results_to_df("results")
     stats_data = []
 
@@ -48,6 +64,7 @@ def on_test_end(environment, **_kwargs):
     result = calculate_stats(result)
     cols_to_keep = [
         "Name",
+        "Baseline File",
         "Average Response Time Change %",
         "Median Response Time Change %",
         "Requests/s Change %",
@@ -79,15 +96,17 @@ def calculate_percent_change(old_value: float, new_value: float):
 
 def strip_name_column(result: pd.DataFrame) -> pd.DataFrame:
     pattern = r"/models/(.*?):predict"
-    result["Name"] = result["Name"].str.extract(pattern)
+    # Keep the full name when it is not a KServe predict path, for example
+    # "/v1/systemone [2k 1q]".
+    result["Name"] = result["Name"].str.extract(pattern)[0].fillna(result["Name"])
     return result
 
 
 def print_rows_above_threshold(result: pd.DataFrame, threshold_value: int = 10):
     rows_above_threshold = result[
-        ~(result.drop("Name", axis=1) < threshold_value).all(axis=1)
+        ~(result.drop(["Name", "Baseline File"], axis=1) < threshold_value).all(axis=1)
     ]
     if rows_above_threshold.empty:
         print("Load test results are within the threshold")
     else:
-        raise AssertionError(rows_above_threshold)
+        raise AssertionError("\n" + rows_above_threshold.to_string())

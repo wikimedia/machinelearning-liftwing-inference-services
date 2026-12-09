@@ -18,6 +18,12 @@ locust
 ```
 This will provide the load test results in the console and it will also run a comparison with the
 previous recorded results (the ones that exist under the results/ directory).
+The comparison matches rows by name. If a row changes by 10% or more, the test
+exits with an error that shows the row and its baseline file. Every
+`*_stats.csv` file directly in `results/` is a baseline. Files in
+subdirectories of `results/` (for example `results/sweep/`) are not baselines,
+so save exploratory runs there. To run without the comparison, add
+`--skip-comparison` (or set `LOCUST_SKIP_COMPARISON=true`).
 
 
 ### Running a specific load test
@@ -153,6 +159,14 @@ and question count, for example `/v1/systemone [20k 1q]`:
 | `image` | One generated 640×480 PNG as a `data:` URL and a short state |
 | `mixed` (default) | All of the above in one run, with the weights in `MIXED_REQUESTS` |
 
+Give more than one category to send only these categories in one run. The
+test then uses the rows of `MIXED_REQUESTS` for these categories, with their
+weights and question counts, and ignores `--questions`:
+
+```bash
+MODEL=clef_omni locust --host https://inference.svc.eqiad.wmnet:30443 -u 4 --category short 2k
+```
+
 Use one category per run for the main results and for tuning. Latency goes
 from under a second (`short`) to about 30 s (`60k`), so the `Aggregated` row of
 a mixed run mostly shows the request mix.
@@ -162,9 +176,12 @@ questions are the five cope-b policies as `noul` questions and the three
 T440223 questions, repeated with unique IDs above eight.
 
 Each state starts with a unique line, because vLLM caches prompt prefixes by
-default. At the end the test prints, for each row, the real
-`usage.input_tokens` and, where the test knows the correct answer (one cope-b
-article, or the image colour), how many `noul` answers match it.
+default. At the end the test prints a table with one line for each row and a
+total. The table shows the real `usage.input_tokens` (mean, min and max), the
+throughput (requests/s, questions/s and input tokens/s) and, where the test
+knows the correct answer (one cope-b article, or the image colour), how many
+`noul` answers match it. It counts only successful requests, and the elapsed
+time includes the ramp-up.
 
 After the move to the `llm` namespace, set the names:
 

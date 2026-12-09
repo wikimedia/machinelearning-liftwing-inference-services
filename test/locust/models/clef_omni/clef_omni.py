@@ -23,6 +23,11 @@ question count, for example "/v1/systemone [20k 1q]":
     image   One generated PNG as a data: URL and a short state.
     mixed   All categories in one run, with the weights in MIXED_REQUESTS.
 
+Give more than one category to send only these categories, with their rows
+and weights from MIXED_REQUESTS:
+
+    MODEL=clef_omni locust --host http://localhost:8000 -u 1 --category short 2k
+
 Use one category per run for the main results and for tuning. A mixed run
 shows how long requests in the same batch slow down short requests.
 
@@ -37,6 +42,7 @@ import json
 import os
 import random
 import struct
+import time
 import zlib
 
 from locust import FastHttpUser, constant, events, task
@@ -116,16 +122,24 @@ IMAGE_QUESTION = {"type": "noul", "instructions": "Is the image mostly red?"}
 
 # The input tokens and the label matches for each row, per worker process.
 _row_stats: dict[str, dict] = {}
+# The monotonic clock time at the start of the test, per worker process.
+_test_start_time: float | None = None
 
 
 @events.init_command_line_parser.add_listener
 def _add_arguments(parser):
     parser.add_argument(
         "--category",
+        nargs="+",
         choices=[*CATEGORIES, "mixed"],
-        default="mixed",
+        default=["mixed"],
         env_var="CLEF_OMNI_CATEGORY",
-        help="The request category. Default mixed sends all categories.",
+        help=(
+            "One or more request categories, for example: --category short 2k. "
+            "With more than one category, the test uses the rows of "
+            "MIXED_REQUESTS for these categories. Default mixed sends all "
+            'categories. In the environment variable, use a list: "[short, 2k]".'
+        ),
     )
     parser.add_argument(
         "--questions",
@@ -133,10 +147,30 @@ def _add_arguments(parser):
         default=1,
         env_var="CLEF_OMNI_QUESTIONS",
         help=(
-            f"Questions per request, 1 to {MAX_QUESTIONS}. A mixed run "
-            "ignores this and uses MIXED_REQUESTS."
+            f"Questions per request, 1 to {MAX_QUESTIONS}. A run with more "
+            "than one category ignores this and uses MIXED_REQUESTS."
         ),
     )
+
+
+def selected_categories(category_option) -> set[str]:
+    """Return the categories from the --category value.
+
+    The command line gives a list. An environment variable or the web UI can
+    give one string, with spaces or commas between the categories.
+    """
+    if isinstance(category_option, str):
+        category_option = category_option.replace(",", " ").split()
+    categories = set(category_option)
+    if "mixed" in categories:
+        return set(CATEGORIES)
+    unknown_categories = categories - set(CATEGORIES)
+    if unknown_categories or not categories:
+        raise ValueError(
+            f"--category must be one or more of {', '.join(CATEGORIES)} or "
+            f"mixed, not {category_option}."
+        )
+    return categories
 
 
 def policy_question(policy_text: str) -> dict:
@@ -204,12 +238,14 @@ def unique_line() -> str:
     return f"Revision ID: {random.randint(10**8, 10**9 - 1)}\n\n"
 
 
-def record_row(row_name: str, input_tokens, label_match) -> None:
+def record_row(row_name: str, question_count: int, input_tokens, label_match) -> None:
+    """Record one successful request."""
     stats = _row_stats.setdefault(
         row_name,
         {"requests": 0, "tokens": [], "labelled": 0, "label_matches": 0},
     )
     stats["requests"] += 1
+    stats["question_count"] = question_count
     if isinstance(input_tokens, int):
         stats["tokens"].append(input_tokens)
     if label_match is not None:
@@ -239,12 +275,14 @@ class ClefOmni(FastHttpUser):
             raise ValueError(
                 f"--questions must be 1 to {MAX_QUESTIONS}, not {options.questions}."
             )
-        if options.category == "mixed":
-            self.request_kinds = [(c, q) for c, q, _ in MIXED_REQUESTS]
-            self.request_weights = [w for _, _, w in MIXED_REQUESTS]
-        else:
-            self.request_kinds = [(options.category, options.questions)]
+        categories = selected_categories(options.category)
+        if len(categories) == 1:
+            self.request_kinds = [(categories.pop(), options.questions)]
             self.request_weights = [1]
+        else:
+            mixed_requests = [r for r in MIXED_REQUESTS if r[0] in categories]
+            self.request_kinds = [(c, q) for c, q, _ in mixed_requests]
+            self.request_weights = [w for _, _, w in mixed_requests]
         self.articles, self.policy_questions = load_dataset()
         # The policy questions and the T440223 questions, in a fixed order.
         self.question_pool = list(self.policy_questions.items()) + [
@@ -355,22 +393,101 @@ class ClefOmni(FastHttpUser):
             if label is not None and isinstance(p_yes, (int, float)):
                 label_match = (p_yes >= 0.5) == label
             input_tokens = (result.get("usage") or {}).get("input_tokens")
-            record_row(row_name, input_tokens, label_match)
+            record_row(row_name, question_count, input_tokens, label_match)
+
+
+@events.test_start.add_listener
+def _start_clock(environment, **_kwargs):
+    global _test_start_time
+    _test_start_time = time.monotonic()
+
+
+REPORT_COLUMNS = [
+    # (heading, width). The first column is aligned left, the others right.
+    ("Name", 12),
+    ("# reqs", 7),
+    ("tok mean", 9),
+    ("tok min", 8),
+    ("tok max", 8),
+    ("req/s", 7),
+    ("questions/s", 12),
+    ("tok/s", 8),
+    ("labels", 8),
+]
+
+
+def report_line(cells: list[str]) -> str:
+    """Return one line of the report table."""
+    (first_cell, *other_cells) = cells
+    (_, first_width), *other_columns = REPORT_COLUMNS
+    parts = [first_cell.ljust(first_width)]
+    parts += [cell.rjust(width) for cell, (_, width) in zip(other_cells, other_columns)]
+    return " | ".join(parts)
 
 
 @events.test_stop.add_listener
 def _report(environment, **_kwargs):
     if not _row_stats:
         return
-    print("[clef-omni] Counted per worker process.")
+    if _test_start_time is None:
+        elapsed_seconds = 0.0
+    else:
+        elapsed_seconds = time.monotonic() - _test_start_time
+
+    def per_second(count: float, digits: int) -> str:
+        if not elapsed_seconds:
+            return "-"
+        return f"{count / elapsed_seconds:.{digits}f}"
+
+    separator = "-+-".join("-" * width for _, width in REPORT_COLUMNS)
+    table_lines = [
+        "",
+        "Clef-Omni throughput: successful requests only, per worker process,"
+        f" {elapsed_seconds:.0f} s with the ramp-up. tok = input tokens.",
+        report_line([heading for heading, _ in REPORT_COLUMNS]),
+        separator,
+    ]
+    total_requests = total_questions = total_tokens = 0
+    all_tokens = []
     for row_name, stats in sorted(_row_stats.items()):
         tokens = stats["tokens"]
-        line = f"[clef-omni] {row_name}: {stats['requests']} requests"
-        if tokens:
-            line += (
-                f", input_tokens mean {sum(tokens) / len(tokens):.0f}"
-                f" (min {min(tokens)}, max {max(tokens)})"
-            )
+        row_questions = stats["requests"] * stats["question_count"]
+        total_requests += stats["requests"]
+        total_questions += row_questions
+        total_tokens += sum(tokens)
+        all_tokens += tokens
+        labels = "-"
         if stats["labelled"]:
-            line += f", labels matched {stats['label_matches']}/{stats['labelled']}"
-        print(line)
+            labels = f"{stats['label_matches']}/{stats['labelled']}"
+        table_lines.append(
+            report_line(
+                [
+                    row_name.removeprefix("/v1/systemone "),
+                    str(stats["requests"]),
+                    f"{sum(tokens) / len(tokens):.0f}" if tokens else "-",
+                    str(min(tokens)) if tokens else "-",
+                    str(max(tokens)) if tokens else "-",
+                    per_second(stats["requests"], 2),
+                    per_second(row_questions, 2),
+                    per_second(sum(tokens), 0),
+                    labels,
+                ]
+            )
+        )
+    table_lines.append(separator)
+    table_lines.append(
+        report_line(
+            [
+                "Total",
+                str(total_requests),
+                f"{total_tokens / len(all_tokens):.0f}" if all_tokens else "-",
+                str(min(all_tokens)) if all_tokens else "-",
+                str(max(all_tokens)) if all_tokens else "-",
+                per_second(total_requests, 2),
+                per_second(total_questions, 2),
+                per_second(total_tokens, 0),
+                "",
+            ]
+        )
+    )
+    print("\n".join(table_lines))

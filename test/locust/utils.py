@@ -9,16 +9,21 @@ import requests
 
 def load_all_results_to_df(root_dir):
     all_dfs = []
-    for subdir, dirs, files in os.walk(root_dir):
-        for file in files:
-            if file.endswith("_stats.csv"):
-                file_path = os.path.join(subdir, file)
-                try:
-                    df = pd.read_csv(file_path)
-                except pd.errors.EmptyDataError:
-                    continue
-                df = df[df["Name"] != "Aggregated"]  # filter out aggregated rows
-                all_dfs.append(df)
+    # Read only the top level of root_dir. Subdirectories keep exploratory
+    # runs (for example a sweep of user counts), and these are not baselines.
+    for file in sorted(os.listdir(root_dir)):
+        file_path = os.path.join(root_dir, file)
+        if not (file.endswith("_stats.csv") and os.path.isfile(file_path)):
+            continue
+        try:
+            df = pd.read_csv(file_path)
+        except pd.errors.EmptyDataError:
+            continue
+        df = df[df["Name"] != "Aggregated"]  # filter out aggregated rows
+        # Keep the file name, so that a failed comparison shows the
+        # baseline file.
+        df["Baseline File"] = file_path
+        all_dfs.append(df)
     return pd.concat(all_dfs, ignore_index=True)
 
 
