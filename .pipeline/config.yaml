@@ -86,16 +86,6 @@ pipelines:
             name: '${setup.project}-ores-legacy'
             tags: [stable]
 
-  readability-publish:
-    blubberfile: readability/blubber.yaml
-    stages:
-      - name: publish
-        build: production
-        publish:
-          image:
-            name: '${setup.project}-readability'
-            tags: [stable]
-
   langid-publish:
     blubberfile: langid/blubber.yaml
     stages:

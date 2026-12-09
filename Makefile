@@ -14,12 +14,10 @@ articlequality \
 articletopic-outlink \
 clean \
 clone-wmf-kserve-numpy-200 \
-download-nltk-punkt \
 edit-check \
 install-torch \
 language-identification \
 logo-detection \
-readability \
 reference-quality \
 revertrisk-language-agnostic \
 revertrisk-multilingual \
@@ -133,21 +131,6 @@ logo-detection:
 	DEP_DIR="." \
 	CUT_DIRS=2 \
 	ACCEPT_REGEX="."
-
-# Command for readability model-server
-readability:
-	@$(MAKE) download-nltk-punkt run-server MODEL_NAME="readability" \
-	MODEL_URL="readability/multilingual/20240805140437/model.bin" \
-	MODEL_SERVER_PARENT_DIR="src/models/readability_model" \
-	MODEL_PATH="models/readability/multilingual/20240805140437/model.bin" \
-	MODEL_SERVER_DIR="model_server" \
-	DEP_DIR="." \
-	CUT_DIRS=2 \
-	ACCEPT_REGEX="."
-
-# Download NLTK Punkt sentence tokenizer used by readability
-download-nltk-punkt: $(VENV)/bin/activate
-	@$(PYTHON) -m nltk.downloader punkt
 
 # Command for revertrisk-language-agnostic model-server
 revertrisk-language-agnostic:
