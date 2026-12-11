@@ -576,6 +576,53 @@ def _fold_unreadable_latin(text: str) -> str:
     )
 
 
+_PAREN_WITH_LABEL_RE = re.compile(r"\(([^()]*:[^()]*)\)")
+# A comma directly followed by a digit is part of a number ("9,539,673"),
+# not a separator between gloss parts.
+_GLOSS_SEPARATOR_RE = re.compile(r"\s*(;|,(?!\d))\s*")
+# One label or several in a row, with no text left after any of them.
+_EMPTY_GLOSS_RE = re.compile(r"(?:[A-Za-z][A-Za-z ]*:\s*)+")
+
+
+def _drop_empty_glosses(text: str) -> str:
+    """Remove language labels whose text was stripped as unreadable.
+
+    "Haifa (Arabic: حيفا, romanized: Ḥayfā)" becomes "Haifa (Arabic: ,
+    romanized: Ḥayfā)" once the scripts go, and the voice would read the
+    bare label aloud. Parts separated by ";" or "," are checked one by
+    one: an empty label is dropped ("(romanized: Ḥayfā)"), and a
+    parenthesis left with nothing is removed. Where labels are dropped
+    from between two kept parts, the stronger separator is kept (";" if
+    there was one), so the grouping still reads as written. Parentheses
+    with no empty label are returned untouched.
+
+    Must run before the ": ," collapse, which would otherwise join an
+    empty label onto the next one ("Arabic: romanized: Ḥayfā").
+    """
+
+    def fix(m: re.Match) -> str:
+        tokens = _GLOSS_SEPARATOR_RE.split(m.group(1).strip())
+        parts, separators = tokens[0::2], tokens[1::2]
+        out: list[str] = []
+        between: list[str] = []  # separators since the last kept part
+        dropped = False
+        for i, part in enumerate(parts):
+            if i:
+                between.append(separators[i - 1])
+            if not part or _EMPTY_GLOSS_RE.fullmatch(part):
+                dropped = True
+                continue
+            if out:
+                out.append("; " if ";" in between else ", ")
+            out.append(part)
+            between = []
+        if not dropped:
+            return m.group(0)
+        return f"({''.join(out)})" if out else ""
+
+    return _PAREN_WITH_LABEL_RE.sub(fix, text)
+
+
 def clean_spoken_text(text: str) -> str:
     """Normalize Wikipedia text for TTS: removes citations, HTML, phonetic
     guides, expands units, normalizes numbers, dates, currency, and
@@ -721,10 +768,11 @@ def clean_spoken_text(text: str) -> str:
     # Scripts espeak cannot read: strip, keep the romanization beside them
     text = _GREEK_WORD_RE.sub("", text)
     text = _strip_unreadable_scripts(text)
-    # Collapse damage left by script removal: ": ," -> ": ";
-    # a gloss with nothing left ("(Japanese: )") -> removed.
+    # Collapse damage left by script removal. Empty labels go first
+    # ("(Arabic: , romanized: Ḥayfā)" -> "(romanized: Ḥayfā)"); the ": ,"
+    # collapse after it would otherwise join them onto the next label.
+    text = _drop_empty_glosses(text)
     text = re.sub(r":\s*,\s*", ": ", text)
-    text = re.sub(r"\(\s*[A-Za-z][A-Za-z ]*:\s*\)", "", text)
     text = re.sub(r"\s+,\s*", ", ", text)
 
     # ── 4. NeMo full normalisation ──────────────────────────────────────────

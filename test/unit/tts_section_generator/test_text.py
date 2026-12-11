@@ -572,3 +572,30 @@ def test_folded_text_phonemizes_at_the_normal_rate():
     assert before / len(segment) > 1.3, "expected the unfolded text to be dense"
     assert after / len(segment) < 1.2, "folded text should read at the normal rate"
     assert after < MAX_PHONEME_LENGTH
+
+
+# Pronunciation list entries. Kokoro's phonemizer (eSpeak NG) gets these
+# wrong unaided: "Echidna" as ETCH-id-nuh, "Robotnik" stressed on its
+# first syllable, and abbreviations read letter by letter ("Jr." as
+# "jay-arr"). The abbreviations are in NeMo's default whitelist, but
+# passing our own whitelist replaces the defaults in deterministic mode.
+@pytest.mark.parametrize(
+    "text, spoken",
+    [
+        ("Knuckles the Echidna appears.", "akidna"),
+        ("The echidna is a mammal.", "akidna"),
+        ("Doctor Ivo Robotnik returns.", "ro botnik"),
+        ("Gerry Alanguilan Jr. drew comics.", "Alanguilan junior"),
+        ("They climbed Mt. Everest.", "Mount Everest"),
+        ("He lived in Ft. Worth.", "Fort Worth"),
+        ("Kramer vs. Kramer won.", "Kramer versus Kramer"),
+        ("Lt. Dan served.", "Lieutenant Dan"),
+        ("Sgt. Pepper played.", "Sergeant Pepper"),
+        ("Capt. Cook sailed.", "Captain Cook"),
+        ("Prof. Smith lectured.", "Professor Smith"),
+    ],
+)
+def test_pronunciation_list_entries_are_applied(text, spoken):
+    pytest.importorskip("nemo_text_processing")
+    init_nemo()
+    assert spoken in clean_spoken_text(text)

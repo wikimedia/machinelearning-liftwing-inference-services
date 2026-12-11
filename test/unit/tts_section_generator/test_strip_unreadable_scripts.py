@@ -14,6 +14,7 @@ import pytest
 
 from src.models.tts_section_generator.tts_generator.text import (
     _KEEP_NON_ASCII,
+    _drop_empty_glosses,
     _strip_unreadable_scripts,
     clean_spoken_text,
 )
@@ -239,3 +240,77 @@ def test_no_unreadable_character_reaches_the_caption_text(text):
 
         script = unicodedata.name(ch, "?").split()[0]
         assert script in ("LATIN", "GREEK"), f"{ch!r} ({script}) survived in {out!r}"
+
+
+# ── Glosses left empty by the strip ─────────────────────────────────────
+# Reported from the Android app's Phase 1 test: the Laksa lead was read as
+# "Laksa, Jawi, Chinese, is a spicy noodle dish".
+
+
+@pytest.mark.parametrize(
+    "text, spoken",
+    [
+        # one label, the case the old rule covered
+        ("Tokyo (Japanese: 東京) is a city.", "Tokyo is a city."),
+        # several labels, separated by semicolons or commas
+        ("Laksa (Jawi: لقسا; Chinese: 叻沙) is a dish.", "Laksa is a dish."),
+        ("Haifa (Arabic: حيفا, Hebrew: חיפה) is a city.", "Haifa is a city."),
+    ],
+)
+def test_empty_glosses_are_not_read_aloud(text, spoken):
+    assert spoken in clean_spoken_text(text)
+
+
+@pytest.mark.parametrize(
+    "text, dropped, kept",
+    [
+        ("Beijing (Chinese: 北京; pinyin: Běijīng) is a city.", "Chinese", "pinyin"),
+        ("Beijing (Chinese: 北京, pinyin: Běijīng) is a city.", "Chinese", "pinyin"),
+        ("Haifa (Arabic: حيفا, romanized: Ḥayfā) is a city.", "Arabic", "romanized"),
+        ("Tokyo (Japanese: 東京, Hepburn: Tōkyō) is a city.", "Japanese", "Hepburn"),
+    ],
+)
+def test_a_gloss_that_still_says_something_keeps_it(text, dropped, kept):
+    spoken = clean_spoken_text(text)
+
+    assert dropped not in spoken
+    assert kept in spoken
+
+
+def test_every_empty_label_goes_in_a_mixed_gloss():
+    """Haifa's lead: two languages, each with a script, a romanization and
+    an IPA transcription, mixing ";" and "," separators. The transcriptions
+    are already gone here, as the HTML stage strips .IPA before this text
+    step runs, leaving bare "IPA:" labels."""
+    spoken = clean_spoken_text(
+        "Haifa (Hebrew: חיפה, romanized: Ḥayfā, IPA: ; "
+        "Arabic: حيفا, romanized: Ḥayfā, IPA: ) is a city."
+    )
+
+    for label in ("Hebrew", "Arabic", "IPA"):
+        assert label not in spoken
+    assert "romanized" in spoken
+
+
+@pytest.mark.parametrize(
+    "text, number",
+    [
+        ("Cairo (Arabic: القاهرة; population: 9,539,673) is a city.", "9,539,673"),
+        ("X (Russian: Икс; 1,500 km) is a road.", "1,500"),
+        # a list comma and a number comma side by side
+        ("Y (Arabic: القاهرة, 3,000 BC) is a site.", "3,000"),
+    ],
+)
+def test_numbers_inside_a_gloss_keep_their_commas(text, number):
+    """Dropping a label must not split "9,539,673" into three numbers.
+    Checked before NeMo runs, since NeMo then reads the number as words."""
+    assert number in _drop_empty_glosses(_strip_unreadable_scripts(text))
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["He was born (in 1968) and won.", "They won (ratio 3:1) twice."],
+)
+def test_parentheses_without_an_empty_gloss_are_untouched(text):
+    """Only labels emptied by the strip go; other parentheses stay."""
+    assert "(" in clean_spoken_text(text)
