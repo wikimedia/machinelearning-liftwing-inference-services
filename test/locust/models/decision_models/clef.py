@@ -10,6 +10,19 @@ fictional wikitext to each state until the request has about N input tokens:
 
     MODEL=decision_models locust --input-tokens 12000
 
+To test the image path, attach generated 640x480 PNG images. --images sets
+the number of images in an image request (1 to 4, the server MAX_IMAGES).
+--image-share sets the fraction of requests with images. The other requests
+are text only, so one run mixes text and image requests in the same vLLM
+batches:
+
+    MODEL=decision_models locust --input-tokens 8000 --images 2 --image-share 0.5
+
+The model takes at most 16,384 tokens (MAX_MODEL_LEN in model.py), images
+included. The server cuts a longer state without an error, so the test refuses
+an --input-tokens and --images combination that does not fit. The report at
+the end shows the real token counts and how many requests the server cut.
+
 clef-flash runs only on ml-serve-eqiad, so the staging host in locust.conf
 does not work. A local server ignores the Host header, but it uses the
 model.py default name:
@@ -17,8 +30,12 @@ model.py default name:
     MODEL=decision_models MODEL_NAME=clef-flash locust --host http://localhost:8080 -u 8
 """
 
+import base64
 import itertools
 import os
+import random
+import struct
+import zlib
 
 from locust import FastHttpUser, constant, events, task
 
@@ -85,8 +102,30 @@ FILLER_PARAGRAPH_TOKENS = 222
 # The prompt template, the questions and the short state give about 150 tokens.
 BASE_TOKENS = 150
 
-# The server returns the real token count. The test reports it at the end.
-_input_tokens = {"requests": 0, "total": 0, "min": None, "max": None}
+# The server refuses a state above MAX_STATE_CHARS (default 60,000).
+MAX_STATE_CHARS = 60000
+# MAX_MODEL_LEN in model.py. A request with more tokens is cut to this length.
+MAX_MODEL_LEN = 16384
+# MAX_IMAGES in model.py (default 4).
+MAX_IMAGES = 4
+
+# The server scales images to 640 px wide (DEFAULT_MAX_IMAGE_WIDTH), so the
+# test sends this size.
+IMAGE_WIDTH = 640
+IMAGE_HEIGHT = 480
+# A high estimate of the tokens for one 640x480 image, so that a request
+# with images does not go above MAX_MODEL_LEN. The report shows the real
+# count from the server.
+IMAGE_TOKENS = 500
+IMAGE_COLOURS = [(220, 30, 30), (30, 180, 60), (30, 60, 220)]
+IMAGE_STATE_PREFIX = "An editor added these images to the article.\n\n"
+
+# The server returns the real token count. The test reports it at the end,
+# with one line for text requests and one for image requests.
+_input_tokens = {
+    kind: {"requests": 0, "total": 0, "min": None, "max": None, "cut": 0}
+    for kind in ("text", "image")
+}
 
 
 @events.init_command_line_parser.add_listener
@@ -102,6 +141,26 @@ def _add_arguments(parser):
             "tokens. Default 0 sends the short examples."
         ),
     )
+    parser.add_argument(
+        "--images",
+        type=int,
+        default=0,
+        env_var="CLEF_BENCH_IMAGES",
+        help=(
+            f"Generated {IMAGE_WIDTH}x{IMAGE_HEIGHT} images in each image "
+            f"request, 0 to {MAX_IMAGES}. Default 0 sends text only."
+        ),
+    )
+    parser.add_argument(
+        "--image-share",
+        type=float,
+        default=1.0,
+        env_var="CLEF_BENCH_IMAGE_SHARE",
+        help=(
+            "The fraction of requests with images, 0 to 1, when --images is "
+            "above 0. Default 1 attaches images to every request."
+        ),
+    )
 
 
 def pad_body(body: dict, input_tokens: int) -> dict:
@@ -111,12 +170,83 @@ def pad_body(body: dict, input_tokens: int) -> dict:
     return {**body, "state": f"{body['state']}\n\nArticle wikitext:\n\n{filler}"}
 
 
-def record_input_tokens(tokens: int) -> None:
-    stats = _input_tokens
+def check_request_size(input_tokens: int, image_count: int) -> None:
+    """Refuse a request size that the server would cut or refuse.
+
+    The server cuts a request above MAX_MODEL_LEN without an error, so the
+    test would measure a shorter request than the one it reports.
+    """
+    if not 0 <= image_count <= MAX_IMAGES:
+        raise ValueError(f"--images must be 0 to {MAX_IMAGES}, not {image_count}.")
+    text_tokens = max(input_tokens, BASE_TOKENS)
+    estimated_tokens = text_tokens + image_count * IMAGE_TOKENS
+    if estimated_tokens > MAX_MODEL_LEN:
+        max_text_tokens = MAX_MODEL_LEN - image_count * IMAGE_TOKENS
+        raise ValueError(
+            f"--input-tokens {input_tokens} with {image_count} images is about "
+            f"{estimated_tokens} tokens, over MAX_MODEL_LEN {MAX_MODEL_LEN}. "
+            f"Use --input-tokens {max_text_tokens} or less."
+        )
+    if input_tokens > 0:
+        longest_state = max(
+            len(pad_body(body, input_tokens)["state"]) for body in TEXT_BODIES
+        )
+        if longest_state + len(IMAGE_STATE_PREFIX) > MAX_STATE_CHARS:
+            raise ValueError(
+                f"--input-tokens {input_tokens} makes a state of "
+                f"{longest_state} characters, over MAX_STATE_CHARS "
+                f"{MAX_STATE_CHARS}."
+            )
+
+
+def make_png(rgb: tuple[int, int, int]) -> bytes:
+    """Make a PNG in one colour, with random pixels in the first row.
+
+    The random row makes each image different, so the vLLM caches cannot
+    keep it.
+    """
+    noise_row = b"\x00" + os.urandom(IMAGE_WIDTH * 3)
+    colour_row = b"\x00" + bytes(rgb) * IMAGE_WIDTH
+    raw_pixels = noise_row + colour_row * (IMAGE_HEIGHT - 1)
+
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload))
+        )
+
+    header = struct.pack(">IIBBBBB", IMAGE_WIDTH, IMAGE_HEIGHT, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(raw_pixels))
+        + chunk(b"IEND", b"")
+    )
+
+
+def add_images(body: dict, image_count: int) -> dict:
+    """Return a copy of the body with image_count new images.
+
+    clef-flash reads bare base64. It refuses a data: URL.
+    """
+    images = [
+        base64.b64encode(make_png(random.choice(IMAGE_COLOURS))).decode("ascii")
+        for _ in range(image_count)
+    ]
+    return {**body, "state": IMAGE_STATE_PREFIX + body["state"], "images": images}
+
+
+def record_input_tokens(kind: str, tokens: int) -> None:
+    stats = _input_tokens[kind]
     stats["requests"] += 1
     stats["total"] += tokens
     stats["min"] = tokens if stats["min"] is None else min(stats["min"], tokens)
     stats["max"] = tokens if stats["max"] is None else max(stats["max"], tokens)
+    # A request at the limit was probably cut by the server.
+    if tokens >= MAX_MODEL_LEN:
+        stats["cut"] += 1
 
 
 class ClefFlash(FastHttpUser):
@@ -137,7 +267,13 @@ class ClefFlash(FastHttpUser):
             "Content-Type": "application/json",
             "Host": f"{hostname}.{namespace}.wikimedia.org",
         }
-        input_tokens = self.environment.parsed_options.input_tokens
+        options = self.environment.parsed_options
+        input_tokens = options.input_tokens
+        self.image_count = options.images
+        self.image_share = options.image_share
+        if not 0 <= self.image_share <= 1:
+            raise ValueError(f"--image-share must be 0 to 1, not {self.image_share}.")
+        check_request_size(input_tokens, self.image_count)
         bodies = TEXT_BODIES
         # The short examples keep the plain endpoint as the request name, so
         # they match results/clef-flash_stats.csv. Long inputs get their own row.
@@ -145,19 +281,32 @@ class ClefFlash(FastHttpUser):
         if input_tokens > 0:
             bodies = [pad_body(body, input_tokens) for body in TEXT_BODIES]
             self.request_name = f"{self.endpoint_url} [{input_tokens} tokens]"
+        self.image_request_name = (
+            f"{self.endpoint_url} [{max(input_tokens, BASE_TOKENS)} tokens, "
+            f"{self.image_count} images]"
+        )
         self.bodies = itertools.cycle(bodies)
 
     @task
     def get_prediction(self):
+        body = next(self.bodies)
+        request_kind = "text"
+        request_name = self.request_name
+        if self.image_count and random.random() < self.image_share:
+            body = add_images(body, self.image_count)
+            request_kind = "image"
+            request_name = self.image_request_name
         with self.client.post(
             self.endpoint_url,
-            json=next(self.bodies),
+            json=body,
             headers=self.headers,
-            name=self.request_name,
+            name=request_name,
             catch_response=True,
         ) as response:
             if response.status_code != 200:
-                response.failure(f"HTTP {response.status_code}: {response.text[:120]}")
+                # The text is None after a connection error.
+                text = (response.text or "")[:120]
+                response.failure(f"HTTP {response.status_code}: {text}")
                 return
             try:
                 result = response.json()
@@ -171,17 +320,18 @@ class ClefFlash(FastHttpUser):
             response.success()
             tokens = (result.get("usage") or {}).get("input_tokens")
             if isinstance(tokens, int):
-                record_input_tokens(tokens)
+                record_input_tokens(request_kind, tokens)
 
 
 @events.test_stop.add_listener
 def _report(environment, **_kwargs):
-    stats = _input_tokens
-    if not stats["requests"]:
-        return
-    print(
-        f"[clef] input_tokens per request: mean "
-        f"{stats['total'] / stats['requests']:.0f} (min {stats['min']}, "
-        f"max {stats['max']}) over {stats['requests']} requests. "
-        "Counted per worker process."
-    )
+    for kind, stats in _input_tokens.items():
+        if not stats["requests"]:
+            continue
+        print(
+            f"[clef] {kind} requests, input_tokens per request: mean "
+            f"{stats['total'] / stats['requests']:.0f} (min {stats['min']}, "
+            f"max {stats['max']}) over {stats['requests']} requests, "
+            f"{stats['cut']} at the {MAX_MODEL_LEN} limit (cut by the server). "
+            "Counted per worker process."
+        )
