@@ -304,8 +304,9 @@ class ClefFlash(FastHttpUser):
             catch_response=True,
         ) as response:
             if response.status_code != 200:
-                # The text is None after a connection error.
-                text = (response.text or "")[:120]
+                # After a connection error, the status is 0, the text is None
+                # and the error holds the cause.
+                text = (response.text or repr(response.error))[:120]
                 response.failure(f"HTTP {response.status_code}: {text}")
                 return
             try:
