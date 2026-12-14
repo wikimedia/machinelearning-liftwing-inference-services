@@ -15,6 +15,7 @@ import base64
 import contextlib
 import inspect
 import io
+import logging
 import threading
 import time
 from types import SimpleNamespace
@@ -501,6 +502,109 @@ class TestLifecycle:
         assert "images" not in calls[0]
         assert len(calls[1]["images"]) == 1
         assert calls[1]["images"][0].size[0] == DEFAULT_MAX_IMAGE_WIDTH
+
+
+class FakeEngineDeadError(Exception):
+    """Stands in for vllm.v1.engine.exceptions.EngineDeadError."""
+
+
+class DyingEngine:
+    """A vLLM engine that dies when `waiting` requests are in it.
+
+    All the waiting requests then get the error together, as they do when the
+    EngineCore process stops. A later request gets the error at once, as it
+    does at `add_request` in vLLM.
+    """
+
+    def __init__(self, waiting: int):
+        self.waiting = waiting
+        self.arrived = 0
+
+    async def encode(self, prompt, pooling_params, request_id):
+        self.arrived += 1
+        while self.arrived < self.waiting:
+            await asyncio.sleep(0.001)
+        raise FakeEngineDeadError("EngineCore encountered an issue.")
+        yield  # This makes encode an async generator, as in vLLM.
+
+
+class TestEngineDeathLog:
+    """A GPU fault stops the vLLM engine without a Python traceback. The
+    server then logs the requests that were in vLLM, so the log shows the
+    batch at the time of the fault."""
+
+    @pytest.fixture
+    def dying(self, loaded):
+        loaded.engine_dead_error = FakeEngineDeadError
+        loaded.vllm_engine = DyingEngine(waiting=3)
+        return loaded
+
+    @staticmethod
+    def run_together(model, bodies):
+        async def together():
+            return await asyncio.gather(
+                *(model.predict(body) for body in bodies), return_exceptions=True
+            )
+
+        return asyncio.run(together())
+
+    @staticmethod
+    def death_logs(caplog):
+        return [
+            record
+            for record in caplog.records
+            if record.levelno == logging.CRITICAL
+            and "engine is dead" in record.getMessage()
+        ]
+
+    def test_the_requests_in_vllm_are_logged_once(self, dying, caplog):
+        images = [Image.new("RGB", (640, 480)), Image.new("RGB", (640, 360))]
+        bodies = [
+            {"model": "clef-flash", "questions": {}},
+            {"model": "clef-flash", "questions": {}},
+            {"model": "clef-flash", "questions": {}, "images": images},
+        ]
+        with caplog.at_level(logging.CRITICAL):
+            errors = self.run_together(dying, bodies)
+
+        assert all(isinstance(error, InferenceError) for error in errors)
+        (record,) = self.death_logs(caplog)
+        message = record.getMessage()
+        assert "3 requests were in vLLM" in message
+        assert message.count("input_tokens=3") == 3
+        assert message.count("images=0") == 2
+        assert "images=2 image_sizes=[(640, 480), (640, 360)]" in message
+
+    def test_the_log_holds_no_request_content(self, dying, caplog):
+        body = {"model": "clef-flash", "state": "PRIVATE TEXT", "questions": {}}
+        with caplog.at_level(logging.CRITICAL):
+            self.run_together(dying, [dict(body) for _ in range(3)])
+
+        (record,) = self.death_logs(caplog)
+        assert "PRIVATE TEXT" not in record.getMessage()
+
+    def test_a_request_after_the_death_does_not_log_again(self, dying, caplog):
+        with caplog.at_level(logging.CRITICAL):
+            self.run_together(dying, [{"model": "clef-flash", "questions": {}}] * 3)
+            with pytest.raises(InferenceError):
+                asyncio.run(dying.predict({"model": "clef-flash", "questions": {}}))
+
+        assert len(self.death_logs(caplog)) == 1
+        assert dying.engine_requests == {}
+
+    def test_other_errors_do_not_log_a_death(self, loaded, caplog):
+        loaded.engine_dead_error = FakeEngineDeadError
+        loaded.vllm_engine = FakeEngine(prompt_token_ids=(1, 2, 3, 4))
+        with caplog.at_level(logging.CRITICAL):
+            with pytest.raises(InferenceError, match="do not match"):
+                asyncio.run(loaded.predict({"model": "clef-flash", "questions": {}}))
+
+        assert self.death_logs(caplog) == []
+        assert loaded.engine_requests == {}
+
+    def test_normal_requests_leave_no_entries(self, loaded):
+        self.run_together(loaded, [{"model": "clef-flash", "questions": {}}] * 4)
+        assert loaded.engine_requests == {}
 
 
 class TestConfigHelpers:

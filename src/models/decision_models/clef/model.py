@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 import threading
+import time
 import uuid
 import warnings
 from pathlib import Path
@@ -138,6 +139,14 @@ class ClefModel(kserve.Model):
         # holds only the head, so the head runs for one request at a time.
         # The head is small, so the lock costs little.
         self.inference_lock = threading.Lock()
+        # The requests that vLLM runs now, by vLLM request ID. When the engine
+        # dies, the server logs them. Then the log shows the batch at the time
+        # of the failure. The entries hold sizes only, not request content.
+        self.engine_requests: dict[str, dict] = {}
+        self.engine_death_logged = False
+        # vLLM raises this exception when its engine process is dead. load()
+        # sets it, because the unit tests do not install vLLM.
+        self.engine_dead_error: type[Exception] | None = None
         self.ready = False
 
     def load(self) -> None:
@@ -159,6 +168,7 @@ class ClefModel(kserve.Model):
             from vllm.config import PoolerConfig
             from vllm.engine.arg_utils import AsyncEngineArgs
             from vllm.engine.async_llm_engine import AsyncLLMEngine
+            from vllm.v1.engine.exceptions import EngineDeadError
 
             logging.info("Importing the release loader from %s...", self.model_path)
             if self.model_path not in sys.path:
@@ -166,6 +176,7 @@ class ClefModel(kserve.Model):
             import joint_schema_model
 
             self.vendor = joint_schema_model
+            self.engine_dead_error = EngineDeadError
 
             # vLLM starts first because at start it checks that its share of
             # the GPU memory is free. The head and lm_head use the rest.
@@ -486,11 +497,27 @@ class ClefModel(kserve.Model):
             )
             prompt["multi_modal_data"] = {"image": images}
 
+        request_id = uuid.uuid4().hex
+        self.engine_requests[request_id] = {
+            "input_tokens": len(encoded.input_ids),
+            # The log must not stop a request, so an object without a size
+            # gets None.
+            "image_sizes": [getattr(image, "size", None) for image in images or []],
+            "questions": len(encoded.questions),
+            "start_time": time.monotonic(),
+        }
         output = None
-        async for output in self.vllm_engine.encode(
-            prompt, self.pooling_params, request_id=uuid.uuid4().hex
-        ):
-            pass
+        try:
+            async for output in self.vllm_engine.encode(
+                prompt, self.pooling_params, request_id=request_id
+            ):
+                pass
+        except Exception as e:
+            if self.engine_dead_error and isinstance(e, self.engine_dead_error):
+                self._log_engine_requests()
+            raise
+        finally:
+            del self.engine_requests[request_id]
 
         # The head finds each question and option by its token position. If
         # vLLM expands an image to a different number of tokens, every
@@ -501,6 +528,39 @@ class ClefModel(kserve.Model):
                 "The vLLM prompt tokens do not match the encode_record tokens."
             )
         return output.outputs.data
+
+    def _log_engine_requests(self) -> None:
+        """
+        Log the requests that were in vLLM when the engine died.
+
+        A GPU fault stops the engine process without a Python traceback. This
+        log shows which requests the engine ran at that time: their token
+        counts, image sizes and question counts. It does not show the state
+        text or the images.
+
+        All the waiting requests get the error at the same time, so the server
+        logs the list one time only. The first request runs this before any
+        request removes its entry, so the list is complete. A request that
+        arrives after the engine died fails at once, and it is in the list
+        with a run time near zero.
+        """
+        if self.engine_death_logged:
+            return
+        self.engine_death_logged = True
+        now = time.monotonic()
+        request_lines = [
+            f"  {request_id[:8]} input_tokens={request['input_tokens']} "
+            f"images={len(request['image_sizes'])} "
+            f"image_sizes={request['image_sizes']} "
+            f"questions={request['questions']} "
+            f"running={now - request['start_time']:.2f}s"
+            for request_id, request in self.engine_requests.items()
+        ]
+        logging.critical(
+            "The vLLM engine is dead. %d requests were in vLLM:\n%s",
+            len(request_lines),
+            "\n".join(request_lines),
+        )
 
     def _score(self, inputs: dict, encoded, hidden_states) -> dict:
         """
