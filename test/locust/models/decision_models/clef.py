@@ -10,13 +10,17 @@ fictional wikitext to each state until the request has about N input tokens:
 
     MODEL=decision_models locust --input-tokens 12000
 
-To test the image path, attach generated 640x480 PNG images. --images sets
-the number of images in an image request (1 to 4, the server MAX_IMAGES).
---image-share sets the fraction of requests with images. The other requests
-are text only, so one run mixes text and image requests in the same vLLM
-batches:
+To test the image path, attach generated PNG images, 640 px wide. --images
+sets the number of images in an image request (1 to 4, the server
+MAX_IMAGES). --image-height sets their height (default 480). --image-share
+sets the fraction of requests with images. The other requests are text only,
+so one run mixes text and image requests in the same vLLM batches:
 
     MODEL=decision_models locust --input-tokens 8000 --images 2 --image-share 0.5
+
+The server scales each image to 640 px wide, but it does not limit the
+height. A taller image gives more image tokens: about 20 tokens for each 32 px
+of height, so 640x480 gives about 300 tokens and a 640x853 portrait about 540.
 
 The model takes at most 16,384 tokens (MAX_MODEL_LEN in model.py), images
 included. The server cuts a longer state without an error, so the test refuses
@@ -110,13 +114,18 @@ MAX_MODEL_LEN = 16384
 MAX_IMAGES = 4
 
 # The server scales images to 640 px wide (DEFAULT_MAX_IMAGE_WIDTH), so the
-# test sends this size.
+# test sends this width.
 IMAGE_WIDTH = 640
-IMAGE_HEIGHT = 480
-# A high estimate of the tokens for one 640x480 image, so that a request
-# with images does not go above MAX_MODEL_LEN. The report shows the real
-# count from the server.
-IMAGE_TOKENS = 500
+DEFAULT_IMAGE_HEIGHT = 480
+# The vision encoder gives one token for each block of 32x32 px, and two
+# more tokens mark the start and the end of the image. A 640x480 image gave
+# 302 tokens on Lift Wing (T448702), which agrees with this.
+IMAGE_BLOCK_PIXELS = 32
+IMAGE_MARKER_TOKENS = 2
+# The size check adds this margin to the image estimate. The server cuts a
+# request above MAX_MODEL_LEN without an error, so a low estimate is worse
+# than a high one. The report shows the real count from the server.
+IMAGE_TOKEN_MARGIN = 1.05
 IMAGE_COLOURS = [(220, 30, 30), (30, 180, 60), (30, 60, 220)]
 IMAGE_STATE_PREFIX = "An editor added these images to the article.\n\n"
 
@@ -147,8 +156,18 @@ def _add_arguments(parser):
         default=0,
         env_var="CLEF_BENCH_IMAGES",
         help=(
-            f"Generated {IMAGE_WIDTH}x{IMAGE_HEIGHT} images in each image "
-            f"request, 0 to {MAX_IMAGES}. Default 0 sends text only."
+            f"Generated images, {IMAGE_WIDTH} px wide, in each image request, "
+            f"0 to {MAX_IMAGES}. Default 0 sends text only."
+        ),
+    )
+    parser.add_argument(
+        "--image-height",
+        type=int,
+        default=DEFAULT_IMAGE_HEIGHT,
+        env_var="CLEF_BENCH_IMAGE_HEIGHT",
+        help=(
+            f"The height of each image in px. Default {DEFAULT_IMAGE_HEIGHT}. "
+            "Use 853 for a 3:4 portrait. A taller image gives more tokens."
         ),
     )
     parser.add_argument(
@@ -170,7 +189,14 @@ def pad_body(body: dict, input_tokens: int) -> dict:
     return {**body, "state": f"{body['state']}\n\nArticle wikitext:\n\n{filler}"}
 
 
-def check_request_size(input_tokens: int, image_count: int) -> None:
+def image_tokens(image_height: int) -> int:
+    """Return the estimated tokens for one image, without the margin."""
+    columns = -(-IMAGE_WIDTH // IMAGE_BLOCK_PIXELS)
+    rows = -(-image_height // IMAGE_BLOCK_PIXELS)
+    return columns * rows + IMAGE_MARKER_TOKENS
+
+
+def check_request_size(input_tokens: int, image_count: int, image_height: int) -> None:
     """Refuse a request size that the server would cut or refuse.
 
     The server cuts a request above MAX_MODEL_LEN without an error, so the
@@ -178,14 +204,22 @@ def check_request_size(input_tokens: int, image_count: int) -> None:
     """
     if not 0 <= image_count <= MAX_IMAGES:
         raise ValueError(f"--images must be 0 to {MAX_IMAGES}, not {image_count}.")
+    if image_height < 1:
+        raise ValueError(f"--image-height must be 1 or more, not {image_height}.")
     text_tokens = max(input_tokens, BASE_TOKENS)
-    estimated_tokens = text_tokens + image_count * IMAGE_TOKENS
+    all_image_tokens = round(
+        image_count * image_tokens(image_height) * IMAGE_TOKEN_MARGIN
+    )
+    estimated_tokens = text_tokens + all_image_tokens
     if estimated_tokens > MAX_MODEL_LEN:
-        max_text_tokens = MAX_MODEL_LEN - image_count * IMAGE_TOKENS
+        max_text_tokens = MAX_MODEL_LEN - all_image_tokens
+        advice = f"Use --input-tokens {max_text_tokens} or less."
+        if max_text_tokens < BASE_TOKENS:
+            advice = "Use fewer or shorter images."
         raise ValueError(
-            f"--input-tokens {input_tokens} with {image_count} images is about "
-            f"{estimated_tokens} tokens, over MAX_MODEL_LEN {MAX_MODEL_LEN}. "
-            f"Use --input-tokens {max_text_tokens} or less."
+            f"--input-tokens {input_tokens} with {image_count} images of "
+            f"{IMAGE_WIDTH}x{image_height} is about {estimated_tokens} tokens, "
+            f"over MAX_MODEL_LEN {MAX_MODEL_LEN}. {advice}"
         )
     if input_tokens > 0:
         longest_state = max(
@@ -199,7 +233,7 @@ def check_request_size(input_tokens: int, image_count: int) -> None:
             )
 
 
-def make_png(rgb: tuple[int, int, int]) -> bytes:
+def make_png(rgb: tuple[int, int, int], image_height: int) -> bytes:
     """Make a PNG in one colour, with random pixels in the first row.
 
     The random row makes each image different, so the vLLM caches cannot
@@ -207,7 +241,7 @@ def make_png(rgb: tuple[int, int, int]) -> bytes:
     """
     noise_row = b"\x00" + os.urandom(IMAGE_WIDTH * 3)
     colour_row = b"\x00" + bytes(rgb) * IMAGE_WIDTH
-    raw_pixels = noise_row + colour_row * (IMAGE_HEIGHT - 1)
+    raw_pixels = noise_row + colour_row * (image_height - 1)
 
     def chunk(kind: bytes, payload: bytes) -> bytes:
         return (
@@ -217,7 +251,7 @@ def make_png(rgb: tuple[int, int, int]) -> bytes:
             + struct.pack(">I", zlib.crc32(kind + payload))
         )
 
-    header = struct.pack(">IIBBBBB", IMAGE_WIDTH, IMAGE_HEIGHT, 8, 2, 0, 0, 0)
+    header = struct.pack(">IIBBBBB", IMAGE_WIDTH, image_height, 8, 2, 0, 0, 0)
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", header)
@@ -226,15 +260,15 @@ def make_png(rgb: tuple[int, int, int]) -> bytes:
     )
 
 
-def add_images(body: dict, image_count: int) -> dict:
+def add_images(body: dict, image_count: int, image_height: int) -> dict:
     """Return a copy of the body with image_count new images.
 
     clef-flash reads bare base64. It refuses a data: URL.
     """
-    images = [
-        base64.b64encode(make_png(random.choice(IMAGE_COLOURS))).decode("ascii")
-        for _ in range(image_count)
-    ]
+    images = []
+    for _ in range(image_count):
+        png = make_png(random.choice(IMAGE_COLOURS), image_height)
+        images.append(base64.b64encode(png).decode("ascii"))
     return {**body, "state": IMAGE_STATE_PREFIX + body["state"], "images": images}
 
 
@@ -270,10 +304,11 @@ class ClefFlash(FastHttpUser):
         options = self.environment.parsed_options
         input_tokens = options.input_tokens
         self.image_count = options.images
+        self.image_height = options.image_height
         self.image_share = options.image_share
         if not 0 <= self.image_share <= 1:
             raise ValueError(f"--image-share must be 0 to 1, not {self.image_share}.")
-        check_request_size(input_tokens, self.image_count)
+        check_request_size(input_tokens, self.image_count, self.image_height)
         bodies = TEXT_BODIES
         # The short examples keep the plain endpoint as the request name, so
         # they match results/clef-flash_stats.csv. Long inputs get their own row.
@@ -283,7 +318,7 @@ class ClefFlash(FastHttpUser):
             self.request_name = f"{self.endpoint_url} [{input_tokens} tokens]"
         self.image_request_name = (
             f"{self.endpoint_url} [{max(input_tokens, BASE_TOKENS)} tokens, "
-            f"{self.image_count} images]"
+            f"{self.image_count} images {IMAGE_WIDTH}x{self.image_height}]"
         )
         self.bodies = itertools.cycle(bodies)
 
@@ -293,7 +328,7 @@ class ClefFlash(FastHttpUser):
         request_kind = "text"
         request_name = self.request_name
         if self.image_count and random.random() < self.image_share:
-            body = add_images(body, self.image_count)
+            body = add_images(body, self.image_count, self.image_height)
             request_kind = "image"
             request_name = self.image_request_name
         with self.client.post(
