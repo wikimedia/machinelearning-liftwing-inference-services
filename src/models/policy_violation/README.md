@@ -161,9 +161,21 @@ adapter already merged into the base, so no merge step is required: it can be
 run directly from the published weights.
 
 > [!NOTE]
-> This model-server uses HuggingFace transformers rather than vLLM. The `Gemma4ForCausalLM` architecture (model_type `gemma4_text`) [requires vLLM >= 0.19.0](https://github.com/vllm-project/vllm/pull/39291), which is newer than the vLLM 0.14 in the current `amd-vllm014` base image.
+> This model-server runs the model with vLLM 0.22.1 from the `amd-vllm022` base image, through vLLM's async engine (`AsyncLLMEngine`). `predict` is async, so concurrent requests reach the engine together and vLLM batches them. KServe calls a sync `predict` directly on its event loop, so a sync one would serve one request at a time ([T448134](https://phabricator.wikimedia.org/T448134)).
 >
-> On vLLM 0.14 the model falls back to the generic Transformers-MoE backend and fails to load (it cannot resolve the MoE `top_k` as shown in [P93623](https://phabricator.wikimedia.org/P93623)). Until a vLLM >= 0.19.0 base image is available, this server runs the model using HF transformers (see [P93624](https://phabricator.wikimedia.org/P93624)). This model-server has its own `requirements.txt` (kserve + transformers) rather than sharing `policy_violation/requirements.txt`, so that the vLLM-based CoPE-A-9B server above keeps its lean kserve-only dependency set.
+> Earlier versions ran the model with HF transformers, because vLLM 0.14 in the `amd-vllm014` base image could not load the `Gemma4ForCausalLM` architecture ([P93623](https://phabricator.wikimedia.org/P93623)); that [needs vLLM >= 0.19.0](https://github.com/vllm-project/vllm/pull/39291). This model-server's `requirements.txt` only adds kserve: vLLM and transformers come from the base image.
+
+### Settings
+
+Besides `MODEL_NAME`, `MODEL_PATH`, `TRUST_REMOTE_CODE`, `DTYPE`, `QUANTIZATION`, `MAX_MODEL_LEN` and `DISABLE_LOG_STATS`, the server reads:
+
+| Variable | Default | What it sets |
+|---|---|---|
+| `MAX_NUM_BATCHED_TOKENS` | `16384` | The tokens vLLM processes in one scheduler step. A CoPE-B prompt is about 2,500 tokens. Without this, the async engine defaults to 2048, which fits less than one prompt per step and leaves nothing to batch. |
+| `MAX_NUM_SEQS` | `1024` | The requests vLLM runs at the same time. |
+| `WARMUP` | `True` | Run one request at start-up, so the first real request does not pay for kernel compilation. |
+
+The defaults are the values vLLM 0.22.1 gives the offline `LLM` class on MI300X, which this server used before. Check the values vLLM chose in its start-up log.
 
 ### How to run locally
 
@@ -182,7 +194,7 @@ docker run --rm -it \
   -e https_proxy="http://webproxy:8080" \
   -v /path/to/cope-b-a4b:/mnt/models \
   -v $(pwd):/srv/app \
-  docker-registry.wikimedia.org/ml/amd-vllm022:gfx90agfx942rocm7.2.0pytorch2.10.0flash-attn2.8.3aiter0.1.13vllm0.22.1-2 \
+  docker-registry.wikimedia.org/ml/amd-vllm022:gfx90agfx942rocm7.2.0pytorch2.10.0flash-attn2.8.3aiter0.1.13vllm0.22.1-3 \
   bash
 ```
 
@@ -205,8 +217,10 @@ curl -s localhost:8080/v1/models/cope-b-a4b:predict -X POST \
   }'
 ```
 
-Expected response:
+Expected response. The probabilities vary with the input; for example:
 
 ```json
-{"violation": 1}
+{"violation": 1, "p_violation": 0.998, "p_safe": 0.002}
 ```
+
+`p_violation` and `p_safe` are present when the "1" and "0" tokens are among the top 20 logprobs, which is almost always the case.

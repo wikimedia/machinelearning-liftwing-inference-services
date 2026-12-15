@@ -1,11 +1,13 @@
 import logging
 import math
 import os
+import time
+import uuid
 from distutils.util import strtobool
 
 import kserve
 from kserve.errors import InferenceError, InvalidInput
-from vllm import LLM, SamplingParams
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 logging.basicConfig(level=kserve.constants.KSERVE_LOGLEVEL)
 
@@ -13,6 +15,21 @@ logging.basicConfig(level=kserve.constants.KSERVE_LOGLEVEL)
 # emits a single 0/1 token, so both classes are virtually always in the top
 # few; 20 is a generous margin to ensure both "0" and "1" appear.
 LOGPROBS_TOP_K = 20
+
+# Scheduler limits for the async engine. vLLM 0.22.1 picks its defaults by the
+# usage context: the offline `LLM` class this server used before gets 16384
+# tokens per step and 1024 sequences on MI300X, but
+# `AsyncLLMEngine.from_engine_args()` runs in the engine context, which has no
+# entry and falls back to 2048 and 128 (vllm/engine/arg_utils.py). A CoPE-B
+# prompt is about 2,500 tokens, so 2048 would fit less than one prompt per
+# step and leave nothing to batch. These defaults keep the old values; the
+# environment variables below can tune them without a new image.
+DEFAULT_MAX_NUM_BATCHED_TOKENS = 16384
+DEFAULT_MAX_NUM_SEQS = 1024
+
+# A short request run once at start-up, so the first real request does not pay
+# for kernel compilation.
+WARMUP_PAYLOAD = {"policy": "Warm up.", "content": "Warm up."}
 
 # CoPE-B prompt body. Unlike CoPE-A, there is NO "INSTRUCTIONS" header and NO
 # "ANSWER" footer: the Gemma-4 chat template's role markers replace them. This
@@ -45,6 +62,9 @@ class CoPEBModel(kserve.Model):
         quantization: str,
         max_model_len: int,
         disable_log_stats: bool,
+        max_num_batched_tokens: int = DEFAULT_MAX_NUM_BATCHED_TOKENS,
+        max_num_seqs: int = DEFAULT_MAX_NUM_SEQS,
+        warmup: bool = True,
     ) -> None:
         super().__init__(name)
         self.name = name
@@ -54,21 +74,55 @@ class CoPEBModel(kserve.Model):
         self.quantization = quantization
         self.max_model_len = max_model_len
         self.disable_log_stats = disable_log_stats
-        self.model = None
+        self.max_num_batched_tokens = max_num_batched_tokens
+        self.max_num_seqs = max_num_seqs
+        self.warmup = warmup
+        # KServe calls `start_engine()` inside the server event loop when this
+        # flag is True, and `stop_engine()` when the model is unloaded. That
+        # is why the vLLM engine is stored as `vllm_engine`, not `engine`.
+        self.engine = True
+        self.vllm_engine = None
+        self.chat_params = None
         self.ready = False
 
     def load(self) -> None:
-        """Load the vLLM engine with the CoPE-B-A4B model."""
+        """Load the async vLLM engine with the CoPE-B-A4B model."""
         try:
+            # The GPU packages are imported here, so the unit tests do not
+            # need them.
+            from vllm.engine.arg_utils import AsyncEngineArgs
+            from vllm.engine.async_llm_engine import AsyncLLMEngine
+            from vllm.renderers import ChatParams
+
             logging.info("Loading vLLM model...")
-            self.model = LLM(
-                model=self.model_path,
-                trust_remote_code=self.trust_remote_code,
-                dtype=self.dtype,
-                max_model_len=self.max_model_len,
-                quantization=self.quantization,
-                served_model_name=self.name,
-                disable_log_stats=self.disable_log_stats,
+            self.vllm_engine = AsyncLLMEngine.from_engine_args(
+                AsyncEngineArgs(
+                    model=self.model_path,
+                    trust_remote_code=self.trust_remote_code,
+                    dtype=self.dtype,
+                    max_model_len=self.max_model_len,
+                    quantization=self.quantization,
+                    served_model_name=self.name,
+                    disable_log_stats=self.disable_log_stats,
+                    max_num_batched_tokens=self.max_num_batched_tokens,
+                    max_num_seqs=self.max_num_seqs,
+                )
+            )
+
+            # The same chat settings `LLM.chat()` uses (vllm/entrypoints/
+            # offline_utils.py). Rendering with them through the engine's own
+            # renderer gives the same prompt tokens as before: vLLM picks the
+            # chat template and its content format, and Gemma 4 sets
+            # add_special_tokens=False, because the template already adds BOS.
+            self.chat_params = ChatParams(
+                chat_template=None,
+                chat_template_content_format="auto",
+                chat_template_kwargs={
+                    "add_generation_prompt": True,
+                    "continue_final_message": False,
+                    "tools": None,
+                    "tokenize": False,
+                },
             )
 
             self.ready = True
@@ -77,6 +131,31 @@ class CoPEBModel(kserve.Model):
             error_message = f"Failed to load model. Reason: {e}"
             logging.critical(error_message)
             raise kserve.errors.ModelMissingError(error_message)
+
+    async def start_engine(self) -> None:
+        """
+        Run the warmup inside the server event loop.
+
+        The vLLM engine attaches to the first event loop that uses it, so the
+        warmup cannot run inside `load()`, which runs before the server loop
+        starts. KServe calls this method in the server loop because
+        `self.engine` is True.
+
+        The model stays ready during the warmup. KServe calls `load()` again
+        for a request to a model that is not ready, so setting `ready` to False
+        here would load a second engine.
+        """
+        if self.warmup:
+            logging.info("Warming up...")
+            start = time.perf_counter()
+            await self.predict(self.preprocess(dict(WARMUP_PAYLOAD)))
+            logging.info("Warmup done in %.1f s.", time.perf_counter() - start)
+
+    def stop_engine(self) -> None:
+        """Shut the vLLM engine down when KServe unloads the model."""
+        if self.vllm_engine is not None:
+            self.vllm_engine.shutdown()
+        self.ready = False
 
     def preprocess(self, payload: dict, headers: dict[str, str] = None) -> dict:
         """Validate the payload and build the CoPE-B chat conversation."""
@@ -108,10 +187,10 @@ class CoPEBModel(kserve.Model):
         prompt = PROMPT_TEMPLATE.format(policy=policy, content=content)
 
         # CoPE-B requires the Gemma-4 chat template: the prompt is a user turn
-        # and the verdict comes back as the assistant turn. Passing a messages
-        # list to LLM.chat() makes vLLM apply the model's chat template (the
-        # role markers that replace CoPE-A's INSTRUCTIONS/ANSWER text), unlike
-        # the CoPE-A server which raw-concatenates its prompt for LLM.generate().
+        # and the verdict comes back as the assistant turn. `predict` renders
+        # this messages list with the model's chat template (the role markers
+        # that replace CoPE-A's INSTRUCTIONS/ANSWER text), unlike the CoPE-A
+        # server which raw-concatenates its prompt.
         # See: https://huggingface.co/zentropi-ai/cope-b-a4b#1-cope-b-uses-the-gemma-4-chat-template
         messages = [{"role": "user", "content": prompt}]
 
@@ -120,10 +199,13 @@ class CoPEBModel(kserve.Model):
         # meaningful for a deterministic verdict, i.e. temperature == 0.0
         # (greedy). vLLM SamplingParams.logprobs (returns top-k token logprobs
         # per position): https://docs.vllm.ai/en/latest/api/vllm/sampling_params.html
+        # FINAL_ONLY makes the async engine yield the finished output once,
+        # instead of one partial output per generated token.
         sampling_params = SamplingParams(
             max_tokens=max_tokens,
             temperature=temperature,
             logprobs=LOGPROBS_TOP_K,
+            output_kind=RequestOutputKind.FINAL_ONLY,
         )
 
         return {
@@ -131,17 +213,43 @@ class CoPEBModel(kserve.Model):
             "sampling_params": sampling_params,
         }
 
-    def predict(self, inputs: dict, headers: dict[str, str] = None) -> dict:
-        """Perform inference using vLLM."""
+    async def predict(self, inputs: dict, headers: dict[str, str] = None) -> dict:
+        """
+        Perform inference using vLLM.
+
+        Async, so that the event loop stays free while the engine works.
+        KServe calls a sync `predict` directly from its async handler rather
+        than through an executor, so a sync one would hold the event loop for
+        the whole inference: one request at a time, and no health or readiness
+        probes in that window. With an async `predict`, concurrent requests
+        reach the engine together, and vLLM batches them.
+        """
         try:
             logging.info("Performing inference...")
 
-            output = self.model.chat(
-                messages=inputs["messages"],
-                sampling_params=inputs["sampling_params"],
+            # Render and tokenize the conversation the way `LLM.chat()` did,
+            # off the event loop. vLLM recommends passing these outputs to
+            # `generate()` (vllm/v1/engine/async_llm.py).
+            renderer = self.vllm_engine.renderer
+            _, (engine_input,) = await renderer.render_chat_async(
+                [inputs["messages"]],
+                self.chat_params,
+                renderer.default_chat_tok_params,
             )
 
-            completion = output[0].outputs[0]
+            # Every request needs its own id: vLLM rejects a duplicate.
+            output = None
+            async for output in self.vllm_engine.generate(
+                engine_input,
+                inputs["sampling_params"],
+                request_id=uuid.uuid4().hex,
+            ):
+                pass
+
+            if output is None:
+                raise RuntimeError("vLLM returned no output.")
+
+            completion = output.outputs[0]
             generated_text = completion.text.strip()
 
             # logprobs is a list with one entry per generated token. CoPE-B
@@ -175,7 +283,7 @@ class CoPEBModel(kserve.Model):
         except Exception as e:
             error_message = f"Error during inference: {e}"
             logging.error(error_message)
-            raise InferenceError(error_message)
+            raise InferenceError(error_message) from e
 
     def postprocess(self, inputs: dict, headers: dict[str, str] = None) -> dict:
         """Parse the model output into a binary verdict plus class probabilities."""
@@ -228,6 +336,11 @@ if __name__ == "__main__":
     quantization = os.environ.get("QUANTIZATION", None)
     max_model_len = int(os.environ.get("MAX_MODEL_LEN", 8192))
     disable_log_stats = strtobool(os.environ.get("DISABLE_LOG_STATS", "False"))
+    max_num_batched_tokens = int(
+        os.environ.get("MAX_NUM_BATCHED_TOKENS", DEFAULT_MAX_NUM_BATCHED_TOKENS)
+    )
+    max_num_seqs = int(os.environ.get("MAX_NUM_SEQS", DEFAULT_MAX_NUM_SEQS))
+    warmup = strtobool(os.environ.get("WARMUP", "True"))
 
     model = CoPEBModel(
         name=model_name,
@@ -237,6 +350,9 @@ if __name__ == "__main__":
         quantization=quantization,
         max_model_len=max_model_len,
         disable_log_stats=disable_log_stats,
+        max_num_batched_tokens=max_num_batched_tokens,
+        max_num_seqs=max_num_seqs,
+        warmup=warmup,
     )
 
     model.load()

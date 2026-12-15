@@ -249,6 +249,13 @@ pipelines:
             name: '${setup.project}-policy-violation-cope-a-9b'
             tags: [stable]
 
+  policy-violation-cope-b-a4b:
+    blubberfile: policy_violation/blubber_cope_b_a4b.yaml
+    stages:
+      - name: run-test
+        build: test
+        run: true
+
   policy-violation-cope-b-a4b-publish:
     blubberfile: policy_violation/blubber_cope_b_a4b.yaml
     stages:

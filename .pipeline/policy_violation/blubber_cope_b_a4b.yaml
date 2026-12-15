@@ -53,3 +53,55 @@ variants:
         - libdrm-amdgpu1
         - g++
     entrypoint: ["./entrypoint.sh", "model.py"]
+
+  test:
+    # Lint and unit tests do not need ROCm: the tests stub vLLM out, so they
+    # run on a plain bookworm image in seconds instead of pulling the
+    # multi-GB GPU base.
+    base: docker-registry.wikimedia.org/bookworm:20260927
+    runs:
+      environment:
+        # This base has no /srv/venv. Blubber installs the test requirements
+        # into its own py3.11 venv, so replace the py3.12 path list that the
+        # top-level environment sets for the GPU base.
+        PYTHONPATH: /opt/lib/venv/lib/python3.11/site-packages:/srv/app
+    apt:
+      packages:
+        - git
+        - python3
+        - python3-pip
+        - python3-venv
+    copies:
+      - from: local
+        source: src/models/policy_violation/cope_b_a4b
+        destination: src/models/policy_violation/cope_b_a4b
+      - from: local
+        source: tox.ini
+        destination: .
+      - from: local
+        source: .pre-commit-config.yaml
+        destination: .
+      - from: local
+        source: ci_entrypoint.sh
+        destination: entrypoint.sh
+      - from: local
+        source: ruff.toml
+        destination: .
+      - from: local
+        source: requirements-test.txt
+        destination: .
+      - from: local
+        source: test/unit/__init__.py
+        destination: test/unit/__init__.py
+      - from: local
+        source: test/unit/policy_violation
+        destination: test/unit/policy_violation
+    entrypoint: ["./entrypoint.sh", "ci-lint", "ci-unit"]
+    python:
+      version: python3
+      # Deliberately NOT the service requirements.txt: kserve is pinned there
+      # too, but the tests also need pytest, and vLLM comes from the GPU base
+      # image, which this variant does not use. conftest.py stubs vLLM.
+      requirements:
+        - requirements-test.txt
+        - test/unit/policy_violation/requirements.txt

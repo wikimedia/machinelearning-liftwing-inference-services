@@ -1,0 +1,10 @@
+# Deps the unit tests need beyond requirements-test.txt.
+#
+# vllm is deliberately absent: conftest.py stubs the two names model.py
+# imports at module level, so CI does not pull a ROCm image to test payload
+# validation and the async request path. The engine itself is imported inside
+# load(), which the tests drive with stand-ins.
+#
+# kserve is pinned to the model-server's version (0.19.0) so the tests
+# exercise what production runs.
+kserve==0.19.0
