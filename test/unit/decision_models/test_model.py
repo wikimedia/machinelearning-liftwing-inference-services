@@ -361,6 +361,17 @@ class TestPredict:
         with pytest.raises(InferenceError, match="do not match"):
             asyncio.run(loaded.predict({"model": "clef-flash", "questions": {}}))
 
+    def test_an_empty_vllm_stream_is_a_clear_error(self, loaded):
+        """Without the check, the token check reads an attribute of None."""
+
+        async def encode_without_output(prompt, pooling_params, request_id):
+            return
+            yield
+
+        loaded.vllm_engine.encode = encode_without_output
+        with pytest.raises(InferenceError, match="no output"):
+            asyncio.run(loaded.predict({"model": "clef-flash", "questions": {}}))
+
     def test_concurrent_requests_reach_vllm_together(self, loaded):
         """vLLM batches the backbone passes of concurrent requests. This is
         the gain over the transformers server, which ran one at a time."""

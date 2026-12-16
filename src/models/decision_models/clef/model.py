@@ -519,6 +519,11 @@ class ClefModel(kserve.Model):
         finally:
             del self.engine_requests[request_id]
 
+        # If vLLM ends the stream without an output, the token check below
+        # fails with an AttributeError on None. This check gives a clear error.
+        if output is None:
+            raise InferenceError("vLLM returned no output for the request.")
+
         # The head finds each question and option by its token position. If
         # vLLM expands an image to a different number of tokens, every
         # position moves and the answers are wrong without an error. This
