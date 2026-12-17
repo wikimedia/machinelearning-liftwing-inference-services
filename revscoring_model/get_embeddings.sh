@@ -1,6 +1,9 @@
 #!/bin/bash
 
 set -ex
+# Use this for local testing.
+printf 'user_agent = WMF-ML-inference-services-build/1.0 (https://wikitech.wikimedia.org/wiki/Machine_Learning/LiftWing)\n' > /tmp/wgetrc
+export WGETRC=/tmp/wgetrc
 mkdir word2vec
 wget -O Makefile https://raw.githubusercontent.com/wikimedia/drafttopic/master/Makefile
 # download word embedding vectors from /srv/topic/Makefile by searching for strings that match the required targets.
