@@ -20,3 +20,6 @@ anyascii==0.3.3
 
 # Object storage (s3 sink; credentials via AWS_ACCESS_KEY_ID/SECRET env)
 boto3==1.43.54
+
+# Spoken-text cache (normalizer.py); same pin as revertrisk-wikidata
+diskcache==5.6.3

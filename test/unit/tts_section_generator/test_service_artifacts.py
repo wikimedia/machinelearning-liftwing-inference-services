@@ -12,8 +12,10 @@ import math
 import struct
 
 import pytest
+from diskcache import Cache
 from fastapi.testclient import TestClient
-from tts_generator import fetch as fetch_mod, isvc_client, service
+from tts_generator import fetch as fetch_mod, isvc_client, normalizer, service
+from tts_generator.normalizer import SectionNormalizer
 from tts_generator.sinks import _EXT
 
 SR = 24000
@@ -239,6 +241,54 @@ def test_spoken_text_is_what_the_voice_is_sent(client):
 
     assert g.status_code == 200
     assert " ".join(seg["text"] for seg in calls["segments"]) == spoken
+
+
+def test_sections_identical_with_spoken_text_cache_on(client, monkeypatch, tmp_path):
+    """The cache changes how fast a response comes, never what it says."""
+    c, _ = client
+    params = {**SECTIONS, "include_spoken_text": "true"}
+    uncached = c.get("/sections", params=params).json()["sections"]
+
+    with Cache(str(tmp_path / "cache")) as cache:
+        monkeypatch.setattr(service, "_normalizer", SectionNormalizer(cache))
+        first = c.get("/sections", params=params).json()["sections"]
+        second = c.get("/sections", params=params).json()["sections"]
+
+    assert first == second == uncached
+
+
+def test_generate_section_reuses_the_listing_cache(client, monkeypatch, tmp_path):
+    """The daily DAG lists sections, then generates each: the second
+    normalization of a section is served from the cache."""
+    c, _ = client
+    computed = []
+    real_clean = normalizer.clean_spoken_text
+
+    def counting_clean(raw):
+        computed.append(raw)
+        return real_clean(raw)
+
+    def bypassing_the_cache(raw):
+        raise AssertionError("section text must be normalized via _normalizer")
+
+    monkeypatch.setattr(normalizer, "clean_spoken_text", counting_clean)
+    monkeypatch.setattr(service, "clean_spoken_text", bypassing_the_cache)
+    with Cache(str(tmp_path / "cache")) as cache:
+        monkeypatch.setattr(service, "_normalizer", SectionNormalizer(cache))
+        c.get("/sections", params=SECTIONS)
+        listed = len(computed)
+        g = c.post(
+            "/generate-section",
+            json={
+                **SECTIONS,
+                "section_id": "lead",
+                "generation_config": {"artifacts": ["audio_pcm_s16le"]},
+            },
+        )
+
+    assert g.status_code == 200
+    assert listed > 0
+    assert len(computed) == listed
 
 
 # ── isvc client retry semantics ────────────────────────────────────────────

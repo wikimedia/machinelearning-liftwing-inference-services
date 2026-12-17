@@ -145,6 +145,8 @@ development against the ml-staging TTS isvc.
 | `TTS_GEN_LOG_LEVEL` | `INFO` | Python logging level for the service. |
 | `TTS_GEN_NEMO_WHITELIST` | packaged `nemo_whitelist.tsv` | Pronunciation whitelist; its hash is part of `generation_version`. |
 | `TTS_GEN_NEMO_CACHE` | `/tmp/tts-gen-nemo-grammars` | NeMo grammar cache dir (baked into the image at build in deployment). |
+| `TTS_GEN_TEXT_CACHE_MB` | `0` | Size limit of the spoken-text cache, which keeps each section's normalized text on local disk, shared by every process in the pod. `0` turns it off. Keys include `normalizer_version()` and a fingerprint of `text.py`, so entries never go stale; the least recently used are evicted at the limit. |
+| `TTS_GEN_TEXT_CACHE_DIR` | `/tmp/tts-gen-text-cache` | Spoken-text cache directory. Lost with the pod, so the first requests after a deploy are normalized afresh. |
 | `TTS_GEN_FFMPEG` | `ffmpeg` | ffmpeg binary for transcoding. |
 | `TTS_GEN_OPUS_BITRATE` | `32k` | Opus bitrate (mono speech). |
 | `TTS_GEN_OPUS_APPLICATION` | `voip` | Opus encoder tuning (speech intelligibility). |
@@ -235,8 +237,9 @@ Keep in mind:
 - The text is stable for one `generation_version`. Cache it with that
   version and fetch it again when the version changes, to pick up
   corrections.
-- Each request fetches the revision and normalizes every section, so it
-  takes seconds per article and nothing is cached here.
+- Each request fetches the revision. Normalizing every section takes
+  seconds per article; with the spoken-text cache on
+  (`TTS_GEN_TEXT_CACHE_MB`), sections normalized before are reused.
 
 ### `POST /generate-section` response
 

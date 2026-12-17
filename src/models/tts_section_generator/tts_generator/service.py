@@ -42,6 +42,7 @@ from tts_generator.config import (
     SPLIT_GAP_MS,
 )
 from tts_generator.fetch import FetchError, fetch_revision_html, fetch_revision_meta
+from tts_generator.normalizer import SectionNormalizer, build_section_normalizer
 from tts_generator.paragraphs import paragraph_entries, paragraph_word_ranges
 from tts_generator.sections import extract_sections, find_section
 from tts_generator.sinks import InlineSink, SinkWriteError, artifact_key, build_sink
@@ -92,17 +93,24 @@ MEDIA_TYPES = {
 # sink, and a MISCONFIGURED sink still fails the deploy there.
 _sink = InlineSink()
 
+# Same pattern: no cache, i.e. clean_spoken_text called directly as before;
+# startup replaces it with the configured normalizer.
+_normalizer = SectionNormalizer()
+
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
-    global _sink
+    global _sink, _normalizer
     # Sink first: a misconfigured sink must fail the deploy, not request #1.
     _sink = build_sink()
     logger.info("Artifact sink: %s", _sink.mode)
     # NeMo grammar compilation takes 60+ seconds cold; the deployment image
     # bakes the cache at image build (see Dockerfile) so this is fast in prod.
     init_nemo()
+    # Never fails startup: an unusable cache is logged and left out.
+    _normalizer = build_section_normalizer()
     yield
+    _normalizer.close()
 
 
 app = FastAPI(title="TTS Section Generator", version="0.5.0", lifespan=_lifespan)
@@ -187,9 +195,10 @@ def get_sections(
         return result
     meta, html, render_id = result
 
+    sections = extract_sections(html)
+    cleaned_texts = _normalizer.normalize_many([s.raw_text for s in sections])
     out = []
-    for s in extract_sections(html):
-        cleaned = clean_spoken_text(s.raw_text)
+    for s, cleaned in zip(sections, cleaned_texts, strict=True):
         generatable = len(cleaned) > MIN_TEXT_LENGTH
         entry = {
             "section_id": s.section_id,
@@ -266,7 +275,7 @@ def generate_section(req: GenerateRequest):
             "(blocklisted sections are never addressable)",
         )
 
-    cleaned = clean_spoken_text(section.raw_text)
+    cleaned = _normalizer.normalize(section.raw_text)
     if len(cleaned) <= MIN_TEXT_LENGTH:
         return _error(
             422,

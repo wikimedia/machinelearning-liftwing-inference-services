@@ -104,6 +104,15 @@ NEMO_GRAMMAR_CACHE = os.environ.get(
     "/tmp/tts-gen-nemo-grammars",  # noqa: S108
 )
 
+# ── Spoken-text cache ───────────────────────────────────────────────────────
+# Each section's normalized text, cached on local disk and shared by every
+# process in the pod (see normalizer.py). 0 MB, the default, turns it off.
+TEXT_CACHE_DIR = os.environ.get(
+    "TTS_GEN_TEXT_CACHE_DIR",
+    "/tmp/tts-gen-text-cache",  # noqa: S108
+)
+TEXT_CACHE_MB = int(os.environ.get("TTS_GEN_TEXT_CACHE_MB", "0"))
+
 # ── Artifact sink (Phase 3, Spike 2: blob-write mode) ──────────────────────
 # inline: artifacts return as bytes_b64 (default; LAC-native, storage-free)
 # file:   artifacts written under BLOB_SINK_DIR, response carries blob_uri
