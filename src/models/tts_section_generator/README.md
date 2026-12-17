@@ -167,9 +167,11 @@ response entirely; too-short sections appear with `generatable: false` so
 | `wiki_id` | yes | e.g. `enwiki`. |
 | `page_id` | yes | Page the revision must belong to (integrity-checked). |
 | `rev_id` | yes | Exact revision to enumerate. |
+| `include_spoken_text` | no (`false`) | Also return each generatable section's `spoken_text` (see Output). |
 
 ```console
 curl -s "http://localhost:8080/sections?wiki_id=enwiki&page_id=9228&rev_id=1362915217"
+curl -s "http://localhost:8080/sections?wiki_id=enwiki&page_id=9228&rev_id=1362915217&include_spoken_text=true"
 ```
 
 ### `POST /generate-section`
@@ -217,7 +219,24 @@ order:
 | `char_count` | Length of the cleaned (normalized) text. |
 | `content_sha256` | SHA-256 of the normalized text (present iff generatable). Only comparable within one `generation_version`. |
 | `skip_reason` | Present iff not generatable (e.g. `text_below_minimum`). |
+| `spoken_text` | The exact normalized text the voice reads, before it is cut into segments; `content_sha256` is its SHA-256. Present iff generatable and `include_spoken_text=true`. |
 | `render_id` | MediaWiki Parser render identity (UUID from `X-MediaWiki-Render-ID` header). Absent when the header was not present on the Parsoid response (older MW installs). |
+
+#### Using `spoken_text` with another voice
+
+`spoken_text` lets a client synthesize audio itself while reusing this
+service's text processing: content that is not read is removed, and
+numbers, dates, units and abbreviations are written out as spoken.
+Keep in mind:
+
+- Pronunciation fixes are respellings tuned for this service's voice:
+  Kokoro, whose phonemizer is eSpeak NG ("Echidna" becomes "akidna").
+  A voice with a different phonemizer may need its own.
+- The text is stable for one `generation_version`. Cache it with that
+  version and fetch it again when the version changes, to pick up
+  corrections.
+- Each request fetches the revision and normalizes every section, so it
+  takes seconds per article and nothing is cached here.
 
 ### `POST /generate-section` response
 

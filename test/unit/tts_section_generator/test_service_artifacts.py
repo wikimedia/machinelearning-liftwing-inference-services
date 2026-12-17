@@ -7,6 +7,7 @@ error taxonomy, and retry semantics of the isvc client.
 """
 
 import base64
+import hashlib
 import math
 import struct
 
@@ -35,6 +36,8 @@ FIXTURE_HTML = """
 <section data-mw-section-id="1"><h2>Stub</h2><p>Too short.</p></section>
 </body></html>
 """
+
+SECTIONS = {"wiki_id": "enwiki", "page_id": 9228, "rev_id": 1}
 
 
 @pytest.fixture()
@@ -191,6 +194,51 @@ def test_sections_endpoint_marks_short_sections(client):
     assert "content_sha256" in by_id["lead"]
     assert by_id["stub"]["generatable"] is False
     assert by_id["stub"]["skip_reason"] == "text_below_minimum"
+
+
+def test_sections_omit_spoken_text_by_default(client):
+    """Existing callers (the daily pipeline) get the response unchanged."""
+    c, _ = client
+    r = c.get("/sections", params=SECTIONS)
+
+    assert r.status_code == 200
+    assert all("spoken_text" not in s for s in r.json()["sections"])
+
+
+def test_sections_return_spoken_text_on_request(client):
+    c, _ = client
+    r = c.get("/sections", params={**SECTIONS, "include_spoken_text": "true"})
+
+    assert r.status_code == 200
+    by_id = {s["section_id"]: s for s in r.json()["sections"]}
+    lead = by_id["lead"]
+    assert lead["spoken_text"].startswith("Earth is the third planet")
+    # The hash and length a client already sees describe this exact text.
+    digest = hashlib.sha256(lead["spoken_text"].encode("utf-8")).hexdigest()
+    assert digest == lead["content_sha256"]
+    assert len(lead["spoken_text"]) == lead["char_count"]
+    # A section with no audio has no spoken text either.
+    assert "spoken_text" not in by_id["stub"]
+
+
+def test_spoken_text_is_what_the_voice_is_sent(client):
+    """The promise to text-only consumers: the same text, not an
+    approximation of it."""
+    c, calls = client
+    r = c.get("/sections", params={**SECTIONS, "include_spoken_text": "true"})
+    spoken = {s["section_id"]: s for s in r.json()["sections"]}["lead"]["spoken_text"]
+
+    g = c.post(
+        "/generate-section",
+        json={
+            **SECTIONS,
+            "section_id": "lead",
+            "generation_config": {"artifacts": ["audio_pcm_s16le"]},
+        },
+    )
+
+    assert g.status_code == 200
+    assert " ".join(seg["text"] for seg in calls["segments"]) == spoken
 
 
 # ── isvc client retry semantics ────────────────────────────────────────────

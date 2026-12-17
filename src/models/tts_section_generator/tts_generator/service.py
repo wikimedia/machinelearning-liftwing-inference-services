@@ -105,7 +105,7 @@ async def _lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="TTS Section Generator", version="0.4.0", lifespan=_lifespan)
+app = FastAPI(title="TTS Section Generator", version="0.5.0", lifespan=_lifespan)
 
 
 # ── Error helper ────────────────────────────────────────────────────────────
@@ -173,6 +173,14 @@ def get_sections(
     wiki_id: str = Query(...),
     page_id: int = Query(...),
     rev_id: int = Query(...),
+    include_spoken_text: bool = Query(
+        False,
+        description=(
+            "Also return each generatable section's spoken_text: the exact "
+            "normalized text the voice reads. Off by default to keep "
+            "enumeration responses small."
+        ),
+    ),
 ):
     result = _fetch_and_verify(wiki_id, page_id, rev_id)
     if isinstance(result, JSONResponse):
@@ -192,6 +200,9 @@ def get_sections(
         }
         if generatable:
             entry["content_sha256"] = content_sha256(cleaned)
+            if include_spoken_text:
+                # content_sha256 (set above) hashes this exact string.
+                entry["spoken_text"] = cleaned
         else:
             entry["skip_reason"] = "text_below_minimum"
         out.append(entry)

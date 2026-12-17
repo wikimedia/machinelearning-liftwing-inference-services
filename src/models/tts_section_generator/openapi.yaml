@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: TTS Section Generator
-  version: 0.4.0
+  version: 0.5.0
   description: >
     ML-owned compute function for the Wikipedia TTS Audio Archive
     (T430536 successor work). Takes a (wiki, page, revision, section)
@@ -25,10 +25,20 @@ paths:
         TTS business logic and is applied here: blocklisted sections are
         absent from the response entirely; too-short sections appear with
         `generatable: false` so "skipped" is distinguishable from "failed".
+        With `include_spoken_text=true`, each generatable section also
+        carries its spoken text, for clients that synthesize audio
+        themselves.
       parameters:
         - {name: wiki_id, in: query, required: true, schema: {type: string}, example: enwiki}
         - {name: page_id, in: query, required: true, schema: {type: integer}, example: 9228}
         - {name: rev_id, in: query, required: true, schema: {type: integer}}
+        - name: include_spoken_text
+          in: query
+          required: false
+          schema: {type: boolean, default: false}
+          description: >
+            Also return `spoken_text` for each generatable section. Off by
+            default to keep enumeration responses small.
       responses:
         "200":
           description: Sections in document order.
@@ -152,6 +162,16 @@ components:
             revisions whose raw markup differs but normalize identically
             share artifacts. Only comparable within one
             generation_version. Present iff generatable.
+        spoken_text:
+          type: string
+          description: >
+            The exact normalized text the voice reads for this section,
+            before it is cut into segments; content_sha256 is its SHA-256.
+            Pronunciation fixes are respellings tuned for this service's
+            voice (Kokoro, phonemized by eSpeak NG). Stable for one
+            generation_version, so cache it with that version. Present iff
+            generatable and the request set include_spoken_text=true.
+          example: Earth is the third planet from the Sun and the only astronomical object known to harbor life.
 
     GenerationConfig:
       type: object
