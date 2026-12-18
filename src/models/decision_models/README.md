@@ -32,7 +32,7 @@ docker run --rm -it \
   -e https_proxy="http://webproxy:8080" \
   -v /path/to/clef-flash:/mnt/models \
   -v $(pwd):/srv/app \
-  docker-registry.wikimedia.org/ml/amd-vllm022:gfx90agfx942rocm7.2.0pytorch2.10.0flash-attn2.8.3aiter0.1.13vllm0.22.1-3 \
+  docker-registry.wikimedia.org/ml/amd-vllm032:gfx90agfx942rocm7.2.3pytorch2.13.0flash-attn2.8.3aiter0.1.24.post1vllm0.32.0-1 \
   bash
 ```
 
@@ -58,17 +58,17 @@ curl -s localhost:8080/v1/models/clef-flash:predict -X POST \
   }'
 ```
 
-Expected response:
+Expected response, from clef-flash on `ml-lab1002`. The scores and probabilities can differ by about 0.01 between GPUs and vLLM versions; `input_tokens` should match exactly:
 
 ```json
 {
   "model": "clef-flash",
   "answers": {
-    "revert": {"type":"noul", "noul":0.9325},
+    "revert": {"type":"noul", "noul":0.9305},
     "severity": {
-      "type":"score", "score":1.4356, "confidence":0.5363,
+      "type":"score", "score":1.4308, "confidence":0.5324,
       "legend": {"0":"Minor", "1":"Moderate", "2":"Severe"},
-      "probabilities": {"0":0.1008, "1":0.3629, "2":0.5363}
+      "probabilities": {"0":0.1016, "1":0.3659, "2":0.5324}
     }
   },
   "usage": {"input_tokens":228, "output_tokens":0}
